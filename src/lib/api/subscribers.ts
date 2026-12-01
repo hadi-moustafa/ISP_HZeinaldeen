@@ -124,12 +124,16 @@ export async function listDuplicateSubscribers(): Promise<DuplicateSubscriberGro
     return map
   }
 
-  const byUsername = groupBy((s) => (s.external_username ? s.external_username.trim().toLowerCase() : null))
+  // Usernames are per company: the same username at two ISP panels is two
+  // different people (0040), so only a repeat within one company is a duplicate.
+  const byUsername = groupBy((s) =>
+    s.external_username ? `${s.company_id ?? ''}|${s.external_username.trim().toLowerCase()}` : null,
+  )
   const byName = groupBy((s) => (s.name ? s.name.trim().toLowerCase() : null))
 
   const groups: DuplicateSubscriberGroup[] = []
   for (const [value, list] of byUsername) {
-    if (list.length > 1) groups.push({ matchType: 'username', matchValue: value, subscribers: list })
+    if (list.length > 1) groups.push({ matchType: 'username', matchValue: value.split('|')[1], subscribers: list })
   }
   for (const [value, list] of byName) {
     if (list.length > 1) groups.push({ matchType: 'name', matchValue: value, subscribers: list })

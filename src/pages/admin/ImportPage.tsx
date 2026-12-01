@@ -1,43 +1,48 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useStaff } from '../../context/StaffContext'
 import { createService } from '../../lib/api/services'
+import { listCompanies } from '../../lib/api/companies'
 import { logActivity } from '../../lib/api/activityLog'
 import {
-  readWorkbook,
-  defaultColumnMapping,
-  applyColumnMapping,
-  normalizeRows,
   loadImportReferenceData,
-  matchRows,
-  buildBatchRows,
+  planImport,
   diffExistingRows,
-  resolveServiceIdForRow,
+  buildBatchRows,
+  buildReport,
+  downloadJson,
   importSubscribersBatch,
+  verifyImport,
   listImportLogs,
-  CANONICAL_HEADERS,
-  CANONICAL_HEADER_LABELS,
-  REQUIRED_CANONICAL_HEADERS,
   type ImportReferenceData,
   type ImportOptions,
+  type ImportResult,
   type ProtectedField,
-  type ServiceResolutionContext,
-  type WorkbookData,
+  type VerifyResult,
 } from '../../lib/api/import'
-import type { ParsedRow, ImportLog, ColumnMapping } from '../../types/import'
-import {
-  inputClass,
-  primaryButtonClass,
-  secondaryButtonClass,
-  cardClass,
-} from '../../lib/uiClasses'
+import { normalizeSheet, readSheet, type NormalizeResult, type NoteKind, type SheetData } from '../../lib/import/normalize'
+import { columnsOk, profileForCompany, type ProviderProfile } from '../../lib/import/providers'
+import type { Company } from '../../types/reference'
+import type { ImportLog } from '../../types/import'
+import { inputClass, primaryButtonClass, secondaryButtonClass, cardClass } from '../../lib/uiClasses'
 
-type Step = 'upload' | 'columns' | 'preview' | 'result'
+type Step = 'upload' | 'preview' | 'result'
 
-const statusLabel: Record<ParsedRow['connectionStatus'], string> = {
-  active: 'Active',
-  suspended: 'Suspended',
-  cancelled: 'Cancelled',
+const NO_OPTIONS: ImportOptions = { update_expiry: false, update_status: false, update_service: false, update_price: false }
+
+const NOTE_LABELS: Record<NoteKind, string> = {
+  null_conversion: '"None" / "N/A" / blank-looking value stored as empty',
+  assumed_country_code: 'Local phone number: +961 assumed',
+  phone_not_normalised: 'Phone kept as written only (not a usable number)',
+  truncation: 'Time of day dropped (dates are stored as dates)',
+  nationality_mapped: 'Nationality mapped to Lebanese / Syrian',
+  nationality_unknown: 'Nationality not Lebanese / Syrian: left empty',
+  mac_case: 'MAC address upper-cased',
+  warning: 'Unusual values to check',
+}
+
+function beirutToday() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Beirut' })
 }
 
 export function ImportPage() {
@@ -48,64 +53,63 @@ export function ImportPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [logs, setLogs] = useState<ImportLog[]>([])
+  const [companies, setCompanies] = useState<Company[]>([])
+  const [companyId, setCompanyId] = useState('')
 
   const [filename, setFilename] = useState('')
-  const [workbook, setWorkbook] = useState<WorkbookData | null>(null)
-  const [columnMapping, setColumnMapping] = useState<ColumnMapping>({})
-  const [rows, setRows] = useState<ParsedRow[]>([])
+  const [sheet, setSheet] = useState<SheetData | null>(null)
+  const [profile, setProfile] = useState<ProviderProfile | null>(null)
+  const [normalized, setNormalized] = useState<NormalizeResult | null>(null)
   const [ref, setRef] = useState<ImportReferenceData | null>(null)
 
-  // reseller name (normalized) -> company id, filled in by the admin for
-  // Reseller values that don't match an existing company
-  const [companyResolutions, setCompanyResolutions] = useState<Record<string, string>>({})
-  // service name (normalized) -> service id, filled in by the admin picking
-  // an existing service or creating a new one for an unrecognized Service value
+  // file service name (lower-cased) -> service id, for a name with no match
   const [serviceOverrides, setServiceOverrides] = useState<Record<string, string>>({})
-  const [newServiceForm, setNewServiceForm] = useState<Record<string, { comp_id: string; sell_price: string; paid_price: string }>>({})
-
-  const [result, setResult] = useState<{ created: number; updated: number; skipped: number } | null>(null)
-
+  const [newServiceForm, setNewServiceForm] = useState<Record<string, { sell_price: string; paid_price: string }>>({})
   // Which app-managed fields a re-import may overwrite on EXISTING
-  // subscribers. All off by default: expiry (moved by payments/forgiveness/
-  // postponement), status (Deactivate), service and custom price are the
-  // app's to manage once a subscriber exists.
-  const [options, setOptions] = useState<ImportOptions>({
-    update_expiry: false,
-    update_status: false,
-    update_service: false,
-    update_price: false,
-  })
+  // subscribers. All off by default (see 0032).
+  const [options, setOptions] = useState<ImportOptions>(NO_OPTIONS)
+
+  const [result, setResult] = useState<ImportResult | null>(null)
+  const [verify, setVerify] = useState<VerifyResult | null>(null)
 
   useEffect(() => {
     listImportLogs().then(setLogs).catch(() => {})
+    listCompanies()
+      .then((cs) => setCompanies(cs as Company[]))
+      .catch(() => {})
   }, [])
 
   function reset() {
     setStep('upload')
     setFilename('')
-    setWorkbook(null)
-    setColumnMapping({})
-    setRows([])
+    setSheet(null)
+    setProfile(null)
+    setNormalized(null)
     setRef(null)
-    setCompanyResolutions({})
     setServiceOverrides({})
     setNewServiceForm({})
-    setOptions({ update_expiry: false, update_status: false, update_service: false, update_price: false })
+    setOptions(NO_OPTIONS)
     setResult(null)
+    setVerify(null)
     setError(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
   async function handleFile(file: File) {
+    if (!companyId) return
     setLoading(true)
     setError(null)
     try {
-      const data = await readWorkbook(file)
+      const data = readSheet(await file.arrayBuffer())
       if (data.headers.length === 0) throw new Error('No columns found in this file')
+      const p = profileForCompany(companyId)
+      const n = normalizeSheet(data, p, beirutToday())
       setFilename(file.name)
-      setWorkbook(data)
-      setColumnMapping(defaultColumnMapping(data.headers))
-      setStep('columns')
+      setSheet(data)
+      setProfile(p)
+      setNormalized(n)
+      if (columnsOk(n.columns)) setRef(await loadImportReferenceData(companyId))
+      setStep('preview')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to read the file')
     } finally {
@@ -113,91 +117,44 @@ export function ImportPage() {
     }
   }
 
-  const mappedCanonicalHeaders = new Set(Object.values(columnMapping).filter(Boolean))
-  const missingRequiredHeaders = REQUIRED_CANONICAL_HEADERS.filter((h) => !mappedCanonicalHeaders.has(h))
-  const duplicateCanonicalHeaders = CANONICAL_HEADERS.filter(
-    (h) => Object.values(columnMapping).filter((v) => v === h).length > 1,
+  const plan = useMemo(
+    () => (normalized && ref ? planImport(normalized, ref, serviceOverrides) : null),
+    [normalized, ref, serviceOverrides],
   )
-  const sheetNameBlank = !workbook?.sheetName
-  const canContinueFromColumns =
-    missingRequiredHeaders.length === 0 && duplicateCanonicalHeaders.length === 0 && !sheetNameBlank
 
-  async function handleConfirmColumns() {
-    if (!workbook) return
-    setLoading(true)
-    setError(null)
-    try {
-      const raw = applyColumnMapping(workbook.rawRows, columnMapping)
-      const parsed = normalizeRows(raw, workbook.sheetName)
-      const referenceData = await loadImportReferenceData()
-      matchRows(parsed, referenceData)
-      setRows(parsed)
-      setRef(referenceData)
-      setStep('preview')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to apply column mapping')
-    } finally {
-      setLoading(false)
-    }
-  }
+  if (step === 'upload' || !sheet || !normalized || !profile) return renderUpload()
 
-  if (step === 'upload' || !workbook) {
-    return renderUpload()
-  }
+  // Columns don't match this company's export: stop here.
+  if (!columnsOk(normalized.columns) || !ref || !plan) return renderColumnError()
 
-  if (step === 'columns') {
-    return renderColumns()
-  }
-
-  if (!ref) {
-    return renderUpload()
-  }
-
-  const companyResMap = new Map(Object.entries(companyResolutions))
-  const matched = matchRows(rows, ref, companyResMap)
-  const fileCompanyKey = normalize(workbook.sheetName)
-  const fileCompanyId = matched.companyByName.get(fileCompanyKey)?.id ?? companyResolutions[fileCompanyKey] ?? ''
-  const fileCompanyServices = ref.services.filter((s) => s.comp_id === fileCompanyId)
-  const resolutionCtx: ServiceResolutionContext = {
-    serviceByName: matched.serviceByName,
-    companyByName: matched.companyByName,
-    collectorByName: matched.collectorByName,
-    companyResolutions: companyResMap,
-    serviceOverrides: new Map(Object.entries(serviceOverrides)),
-  }
-  const validRows = rows.filter((r) => r.issues.length === 0)
-  const newRows = validRows.filter((r) => !r.existingSubscriberId)
-  const updateRows = validRows.filter((r) => r.existingSubscriberId)
-  const invalidRows = rows.filter((r) =>
-    r.issues.some((i) => i.type === 'missing_username' || i.type === 'missing_name' || i.type === 'missing_company'),
-  )
-  const existingChanges = diffExistingRows(updateRows, ref, (r) => resolveServiceIdForRow(r, resolutionCtx))
+  const company = ref.company
+  const existingChanges = diffExistingRows(plan, ref)
   const protectedCounts: Record<ProtectedField, number> = { expiry: 0, status: 0, service: 0, price: 0 }
   for (const c of existingChanges) {
-    for (const ch of c.changes) {
-      if (ch.field in protectedCounts) protectedCounts[ch.field as ProtectedField] += 1
-    }
+    for (const ch of c.changes) if (ch.field in protectedCounts) protectedCounts[ch.field as ProtectedField] += 1
   }
-  const duplicateRows = rows.filter((r) => r.issues.some((i) => i.type === 'duplicate_username'))
-  const blockedRows = rows.filter((r) => r.connectionStatus === 'suspended')
+  const newCount = plan.accepted.filter((r) => !plan.existingFor(r)).length
+  const existingCount = plan.accepted.length - newCount
 
-  const unresolvedCompaniesLeft = matched.unresolvedCompanies.filter(
-    (name) => !companyResolutions[normalize(name)],
-  )
-  const unresolvedServicesLeft = matched.unresolvedServices.filter(
-    (name) => !serviceOverrides[normalize(name)],
-  )
-  const canConfirm =
-    step === 'preview' &&
-    validRows.length > 0 &&
-    duplicateRows.length === 0 &&
-    unresolvedCompaniesLeft.length === 0 &&
-    unresolvedServicesLeft.length === 0
+  const report = (res?: ImportResult) =>
+    buildReport({
+      filename,
+      company,
+      profile,
+      columns: sheet.headers,
+      readCount: sheet.rows.length,
+      plan,
+      notes: normalized.notes,
+      options,
+      result: res,
+    })
+  const reportName = (mode: string) =>
+    `import-${profile.key}-${filename.replace(/\.[^.]+$/, '').replace(/[^\w-]+/g, '_')}-${mode}.json`
 
   async function createServiceForName(serviceName: string) {
-    const key = normalize(serviceName)
-    const draft = newServiceForm[key]
-    if (!draft || !fileCompanyId || !draft.sell_price || !draft.paid_price) {
+    const k = serviceName.trim().toLowerCase()
+    const draft = newServiceForm[k]
+    if (!draft?.sell_price || !draft.paid_price) {
       setError('Fill in both prices before creating the service.')
       return
     }
@@ -205,19 +162,14 @@ export function ImportPage() {
     setError(null)
     try {
       const service = await createService({
-        comp_id: fileCompanyId,
+        comp_id: company.id,
         name: serviceName,
         sell_price: Number(draft.sell_price),
         paid_price: Number(draft.paid_price),
         is_active: true,
       })
-      const companyName = ref?.companies.find((c) => c.id === fileCompanyId)?.name ?? ''
-      setRef((prev) =>
-        prev
-          ? { ...prev, services: [...prev.services, { ...service, companies: { name: companyName } }] }
-          : prev,
-      )
-      setServiceOverrides((prev) => ({ ...prev, [key]: service.id }))
+      setRef((prev) => (prev ? { ...prev, services: [...prev.services, { ...service, companies: { name: company.name } }] } : prev))
+      setServiceOverrides((prev) => ({ ...prev, [k]: service.id }))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create service')
     } finally {
@@ -226,85 +178,122 @@ export function ImportPage() {
   }
 
   async function handleConfirm() {
-    if (!ref) return
+    if (!plan || !ref) return
     setLoading(true)
     setError(null)
     try {
-      const batchRows = buildBatchRows(validRows, resolutionCtx)
-      const skipped = rows
-        .filter((r) => r.issues.length > 0)
-        .map((r) => ({
-          row: r.rowIndex,
-          username: r.externalUsername || '(blank)',
-          reason: r.issues
-            .map((i) =>
-              i.type === 'missing_username'
-                ? 'missing username'
-                : i.type === 'missing_name'
-                  ? 'missing name'
-                  : i.type === 'missing_company'
-                  ? 'missing company'
-                  : 'duplicate username in file',
-            )
-            .join(', '),
-        }))
-      const res = await importSubscribersBatch(batchRows, filename, staff?.id ?? null, rows.length, skipped, options)
+      const dry = report()
+      const res = await importSubscribersBatch({
+        rows: buildBatchRows(plan, ref),
+        companyId: company.id,
+        filename,
+        staffId: staff?.id ?? null,
+        rowsTotal: sheet!.rows.length,
+        rejects: plan.rejects,
+        options,
+        report: dry,
+      })
       logActivity(
         staff?.id ?? null,
-        `${staff?.username ?? 'Someone'} imported ${filename}: ${res.created} created, ${res.updated} updated, ${res.skipped} skipped`,
+        `${staff?.username ?? 'Someone'} imported ${filename} for ${company.name}: ${res.created} created, ${res.updated} updated, ${res.unchanged} unchanged, ${res.skipped} rejected`,
         'import',
       )
       setResult(res)
       setStep('result')
+      setVerify(await verifyImport(company.id, plan, options, res.outcomes))
       listImportLogs().then(setLogs).catch(() => {})
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Import failed')
+      setError(err instanceof Error ? err.message : 'Import failed; nothing was saved')
     } finally {
       setLoading(false)
     }
   }
 
+  async function runVerify() {
+    if (!plan || !result) return
+    setLoading(true)
+    try {
+      setVerify(await verifyImport(company.id, plan, options, result.outcomes))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Verification failed')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  if (step === 'result' && result) return renderResult()
+  return renderPreview()
+
+  // --- views ------------------------------------------------------------------
+
   function renderUpload() {
+    const chosen = companyId ? profileForCompany(companyId) : null
     return (
       <div>
-        <h1 className="mb-4 text-lg font-semibold text-neutral-900 dark:text-neutral-100">
-          Import subscribers from Excel
-        </h1>
+        <h1 className="mb-4 text-lg font-semibold text-neutral-900">Import subscribers from Excel</h1>
         <div className={cardClass}>
-          <p className="mb-4 text-sm text-neutral-600 dark:text-neutral-300">
-            Upload the subscriber export from the ISP panel (.xlsx). This is a one-way import: new
-            usernames create subscribers, existing usernames update them. Nothing is written until you
-            confirm the preview. The company for every row comes from the Excel sheet's own tab
-            title, not a column — make sure the sheet is named after the company (e.g. "Nova").
+          <p className="mb-4 text-sm text-neutral-600">
+            Pick the company first, then upload its export from the ISP panel (.xlsx). The same username at two
+            companies is two different people, so a file only ever updates its own company's subscribers. Nothing
+            is saved until you confirm the preview.
           </p>
-          {error && <p className="mb-4 text-sm text-red-600 dark:text-red-400">{error}</p>}
+          {error && <p className="mb-4 text-sm text-red-600">{error}</p>}
+          <label className="mb-1 block text-sm font-medium text-neutral-700">Company</label>
+          <select
+            value={companyId}
+            onChange={(e) => setCompanyId(e.target.value)}
+            className={`${inputClass} mb-2`}
+            disabled={loading}
+          >
+            <option value="">Choose the company this file is from…</option>
+            {companies.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+          {chosen && (
+            <p className="mb-4 text-xs text-neutral-500">
+              Expected columns ({chosen.label}, {chosen.columns.length}): {chosen.columns.join(', ')}
+            </p>
+          )}
           <input
             ref={fileInputRef}
             type="file"
             accept=".xlsx,.xls"
-            disabled={loading}
+            disabled={loading || !companyId}
             onChange={(e) => {
               const file = e.target.files?.[0]
               if (file) handleFile(file)
             }}
-            className="block w-full text-sm text-neutral-700 file:mr-3 file:rounded-md file:border-0 file:bg-blue-600 file:px-4 file:py-2.5 file:text-sm file:font-medium file:text-white dark:text-neutral-300"
+            className="block w-full text-sm text-neutral-700 file:mr-3 file:rounded-md file:border-0 file:bg-blue-600 file:px-4 file:py-2.5 file:text-sm file:font-medium file:text-white disabled:opacity-50"
           />
-          {loading && <p className="mt-3 text-sm text-neutral-500 dark:text-neutral-400">Reading file…</p>}
+          {loading && <p className="mt-3 text-sm text-neutral-500">Reading file…</p>}
         </div>
 
         {logs.length > 0 && (
           <div className="mt-6">
-            <h2 className="mb-2 text-sm font-semibold text-neutral-700 dark:text-neutral-300">
-              Recent imports
-            </h2>
+            <h2 className="mb-2 text-sm font-semibold text-neutral-700">Recent imports</h2>
             <div className="space-y-2">
               {logs.map((log) => (
                 <div key={log.id} className={`${cardClass} text-sm`}>
-                  <p className="font-medium text-neutral-900 dark:text-neutral-100">{log.filename}</p>
-                  <p className="text-neutral-500 dark:text-neutral-400">
-                    {new Date(log.created_at).toLocaleString()} · {log.rows_created} created ·{' '}
-                    {log.rows_updated} updated · {log.rows_skipped} skipped
+                  <p className="font-medium text-neutral-900">
+                    {log.filename}
+                    {log.companies && <span className="font-normal text-neutral-500"> · {log.companies.name}</span>}
                   </p>
+                  <p className="text-neutral-500">
+                    {new Date(log.created_at).toLocaleString()} · {log.rows_created} created · {log.rows_updated} updated
+                    {log.rows_unchanged ? ` · ${log.rows_unchanged} unchanged` : ''} · {log.rows_skipped} rejected
+                  </p>
+                  {log.report != null && (
+                    <button
+                      type="button"
+                      onClick={() => downloadJson(`import-report-${log.created_at.slice(0, 10)}-${log.filename}.json`, log.report)}
+                      className="mt-1 text-xs font-medium text-blue-600"
+                    >
+                      Download report
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -314,390 +303,341 @@ export function ImportPage() {
     )
   }
 
-  function renderColumns() {
-    if (!workbook) return null
-    const usedCanonical = new Set(Object.values(columnMapping).filter(Boolean))
-    const unmappedRequired = REQUIRED_CANONICAL_HEADERS.filter((h) => !usedCanonical.has(h))
-
+  function renderColumnError() {
+    const c = normalized!.columns
+    const companyName = companies.find((x) => x.id === companyId)?.name ?? 'this company'
     return (
       <div>
-        <h1 className="mb-1 text-lg font-semibold text-neutral-900 dark:text-neutral-100">
-          Match columns · {filename}
-        </h1>
-        <p className="mb-4 text-sm text-neutral-600 dark:text-neutral-300">
-          Column order doesn't matter — only the wording does, and this file's columns were matched
-          automatically where the wording lined up. Check the guesses below and fix anything that
-          isn't right before continuing; nothing is read from the file's row data until you do.
-        </p>
-
-        {error && <p className="mb-4 text-sm text-red-600 dark:text-red-400">{error}</p>}
-
-        {sheetNameBlank ? (
-          <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700 dark:bg-red-900/40 dark:text-red-200">
-            This file's sheet has no tab title. Every row's company comes from the sheet's own tab
-            name (e.g. a sheet titled "Nova" imports everyone as Nova) — rename the sheet tab in
-            Excel and re-upload.
+        <h1 className="mb-4 text-lg font-semibold text-neutral-900">Columns don't match · {filename}</h1>
+        {error && <p className="mb-4 text-sm text-red-600">{error}</p>}
+        <div className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">
+          <p className="mb-2">
+            This file's columns aren't what {companyName}'s export ({profile!.label}) has, so nothing was read. Check
+            you picked the right company. If the panel's export really changed, the importer needs updating first —
+            otherwise a column would be silently dropped or read as blank.
           </p>
-        ) : (
-          <p className="mb-4 rounded-md bg-blue-50 p-3 text-sm text-blue-800 dark:bg-blue-900/40 dark:text-blue-200">
-            Company for this import: <strong>{workbook.sheetName}</strong> (from the sheet's tab
-            title) — every row will be assigned to this company.
-          </p>
-        )}
+          {c.unknown.length > 0 && (
+            <p>
+              <strong>Columns we don't know:</strong> {c.unknown.join(', ')}
+            </p>
+          )}
+          {c.missing.length > 0 && (
+            <p>
+              <strong>Expected but missing:</strong> {c.missing.join(', ')}
+            </p>
+          )}
+          {c.duplicated.length > 0 && (
+            <p>
+              <strong>Appear twice:</strong> {c.duplicated.join(', ')}
+            </p>
+          )}
+        </div>
+        <button onClick={reset} className={secondaryButtonClass}>
+          Start again
+        </button>
+      </div>
+    )
+  }
 
-        {unmappedRequired.length > 0 && (
-          <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700 dark:bg-red-900/40 dark:text-red-200">
-            Still need a column for: {unmappedRequired.map((h) => CANONICAL_HEADER_LABELS[h]).join(', ')}.
-          </p>
-        )}
-        {duplicateCanonicalHeaders.length > 0 && (
-          <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700 dark:bg-red-900/40 dark:text-red-200">
-            More than one column is mapped to the same field:{' '}
-            {duplicateCanonicalHeaders.map((h) => CANONICAL_HEADER_LABELS[h]).join(', ')}. Each field
-            can only come from one column.
-          </p>
-        )}
-
-        <div className="space-y-2">
-          {workbook.headers.map((header) => (
-            <div key={header} className={`${cardClass} flex items-center justify-between gap-3`}>
-              <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-neutral-800 dark:text-neutral-100">
-                  {header}
-                </p>
-                <p className="text-xs text-neutral-400">column in your file</p>
-              </div>
-              <select
-                value={columnMapping[header] ?? ''}
-                onChange={(e) =>
-                  setColumnMapping((prev) => ({ ...prev, [header]: e.target.value as ColumnMapping[string] }))
-                }
-                className={`${inputClass} max-w-[220px] shrink-0`}
-              >
-                <option value="">Don't import this column</option>
-                {CANONICAL_HEADERS.map((h) => (
-                  <option key={h} value={h}>
-                    {CANONICAL_HEADER_LABELS[h]}
-                  </option>
+  function renderNotes() {
+    const notes = normalized!.notes
+    const groups = new Map<NoteKind, typeof notes>()
+    for (const n of notes) groups.set(n.kind, [...(groups.get(n.kind) ?? []), n])
+    if (groups.size === 0) return null
+    return (
+      <div className="mb-4">
+        <h2 className="mb-2 text-sm font-semibold text-neutral-700">What the importer changes or flags</h2>
+        <div className="space-y-1.5">
+          {[...groups].map(([kind, list]) => (
+            <details key={kind} className={`${cardClass} text-sm`}>
+              <summary className={`cursor-pointer ${kind === 'warning' ? 'text-orange-700' : 'text-neutral-800'}`}>
+                {NOTE_LABELS[kind]} <span className="font-semibold">({list.length})</span>
+              </summary>
+              <div className="mt-2 max-h-60 space-y-0.5 overflow-y-auto text-xs text-neutral-600">
+                {list.map((n, i) => (
+                  <p key={i}>
+                    Row {n.row} · {n.username || '(blank)'}
+                    {n.column ? ` · ${n.column}` : ''}: {n.from !== undefined ? `${n.from}` : ''}
+                    {n.to !== undefined ? ` → ${n.to}` : ''}
+                    {n.message ? ` ${n.from !== undefined ? '— ' : ''}${n.message}` : ''}
+                  </p>
                 ))}
-              </select>
-            </div>
+              </div>
+            </details>
           ))}
         </div>
-
-        <div className="mt-4 flex gap-2">
-          <button onClick={reset} className={secondaryButtonClass}>
-            Cancel
-          </button>
-          <button
-            onClick={handleConfirmColumns}
-            disabled={!canContinueFromColumns || loading}
-            className={primaryButtonClass}
-          >
-            {loading ? 'Reading rows…' : 'Continue'}
-          </button>
-        </div>
       </div>
     )
   }
 
-  if (step === 'result' && result) {
+  function renderPreview() {
+    const companyServices = ref!.services
+    const p = plan!
     return (
       <div>
-        <h1 className="mb-4 text-lg font-semibold text-neutral-900 dark:text-neutral-100">
-          Import complete
-        </h1>
-        <div className={`${cardClass} mb-4`}>
-          <p className="text-neutral-900 dark:text-neutral-100">
-            <span className="font-semibold">{result.created}</span> created ·{' '}
-            <span className="font-semibold">{result.updated}</span> updated ·{' '}
-            <span className="font-semibold">{result.skipped}</span> skipped
-          </p>
-          <p className="mt-1 text-sm text-neutral-500 dark:text-neutral-400">from {filename}</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button onClick={reset} className={primaryButtonClass}>
-            Import another file
-          </button>
-          <Link to="/admin/subscriber-tools?tab=missing" className={secondaryButtonClass}>
-            Review subscribers with missing data
-          </Link>
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <div>
-      <h1 className="mb-4 text-lg font-semibold text-neutral-900 dark:text-neutral-100">
-        Preview import · {filename}
-      </h1>
-
-      {error && <p className="mb-4 text-sm text-red-600 dark:text-red-400">{error}</p>}
-
-      <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <Stat label="Total rows" value={rows.length} />
-        <Stat label="New subscribers" value={newRows.length} tone="text-emerald-600 dark:text-emerald-400" />
-        <Stat label="Will update" value={updateRows.length} tone="text-blue-600 dark:text-blue-400" />
-        <Stat label="Invalid (missing username/name/company)" value={invalidRows.length} tone="text-red-600 dark:text-red-400" />
-      </div>
-
-      {blockedRows.length > 0 && (
-        <p className="mb-4 rounded-md bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/40 dark:text-amber-200">
-          {blockedRows.length} row(s) have Blocked = 1. These are being imported as{' '}
-          <strong>suspended</strong> (assumed temporary cut-off, not cancelled) — confirm this is
-          right, or ask to change the mapping if the ISP's "Blocked" means something more permanent.
+        <h1 className="mb-1 text-lg font-semibold text-neutral-900">Preview · {filename}</h1>
+        <p className="mb-4 text-sm text-neutral-600">
+          Company: <strong>{company.name}</strong> ({profile!.label}). Nothing has been saved yet.
         </p>
-      )}
 
-      {duplicateRows.length > 0 && (
-        <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700 dark:bg-red-900/40 dark:text-red-200">
-          {new Set(duplicateRows.map((r) => r.externalUsername)).size} username(s) appear more than
-          once in this file: {Array.from(new Set(duplicateRows.map((r) => r.externalUsername))).join(', ')}.
-          Fix the source file and re-upload — duplicates are not resolved automatically.
-        </p>
-      )}
+        {error && <p className="mb-4 text-sm text-red-600">{error}</p>}
 
-      {matched.unresolvedCompanies.length > 0 && (
-        <div className="mb-4">
-          <h2 className="mb-2 text-sm font-semibold text-neutral-700 dark:text-neutral-300">
-            This file's company (from its sheet title) doesn't match an existing company — map it
-          </h2>
-          <div className="space-y-2">
-            {matched.unresolvedCompanies.map((name) => (
-              <div key={name} className={`${cardClass} flex items-center justify-between gap-3`}>
-                <span className="text-sm text-neutral-800 dark:text-neutral-100">{name}</span>
-                <select
-                  value={companyResolutions[normalize(name)] ?? ''}
-                  onChange={(e) =>
-                    setCompanyResolutions((prev) => ({ ...prev, [normalize(name)]: e.target.value }))
-                  }
-                  className={`${inputClass} max-w-xs`}
-                >
-                  <option value="">Choose company…</option>
-                  {ref.companies.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
-          </div>
+        <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <Stat label="Rows in file" value={sheet!.rows.length} />
+          <Stat label="New subscribers" value={newCount} tone="text-emerald-600" />
+          <Stat label={`Already in ${company.name}`} value={existingCount} tone="text-blue-600" />
+          <Stat label="Rejected" value={p.rejects.length} tone="text-red-600" />
         </div>
-      )}
 
-      {matched.unmatchedCollectors.length > 0 && (
-        <p className="mb-4 rounded-md bg-amber-50 p-3 text-sm text-amber-800">
-          Collector not found: {matched.unmatchedCollectors.join(', ')}. Those rows keep their current
-          collector (new subscribers get none) — check the spelling, or add the collector under Admin →
-          Collectors first and re-upload.
-        </p>
-      )}
-
-      {matched.unresolvedServices.length > 0 && (
-        <div className="mb-4">
-          <h2 className="mb-2 text-sm font-semibold text-neutral-700 dark:text-neutral-300">
-            Services not found under {ref.companies.find((c) => c.id === fileCompanyId)?.name ?? 'this company'} — map
-            to one of its services or create one
-          </h2>
-          <div className="space-y-2">
-            {matched.unresolvedServices.map((name) => {
-              const key = normalize(name)
-              const resolved = serviceOverrides[key]
-              if (resolved) {
+        {p.unresolvedServices.length > 0 && (
+          <div className="mb-4">
+            <h2 className="mb-1 text-sm font-semibold text-neutral-700">
+              Services not found under {company.name}
+            </h2>
+            <p className="mb-2 text-xs text-neutral-500">
+              Rows with these services are rejected unless you map each one to an existing {company.name} service or
+              create it. Plans are never created automatically.
+            </p>
+            <div className="space-y-2">
+              {p.unresolvedServices.map((name) => {
+                const k = name.trim().toLowerCase()
+                const draft = newServiceForm[k] ?? { sell_price: '', paid_price: '' }
                 return (
-                  <div key={name} className={`${cardClass} text-sm text-emerald-700 dark:text-emerald-300`}>
-                    "{name}" resolved.
-                  </div>
-                )
-              }
-              const draft = newServiceForm[key] ?? { comp_id: fileCompanyId, sell_price: '', paid_price: '' }
-              return (
-                <div key={name} className={cardClass}>
-                  <p className="mb-2 text-sm font-medium text-neutral-800 dark:text-neutral-100">{name}</p>
-                  <div className="mb-3">
+                  <div key={name} className={cardClass}>
+                    <p className="mb-2 text-sm font-medium text-neutral-800">{name}</p>
                     <select
                       value=""
-                      onChange={(e) =>
-                        setServiceOverrides((prev) => ({ ...prev, [key]: e.target.value }))
-                      }
-                      className={inputClass}
+                      onChange={(e) => setServiceOverrides((prev) => ({ ...prev, [k]: e.target.value }))}
+                      className={`${inputClass} mb-3`}
                     >
-                      <option value="">Map to existing service…</option>
-                      {fileCompanyServices.map((s) => (
+                      <option value="">Map to an existing {company.name} service…</option>
+                      {companyServices.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}
                         </option>
                       ))}
                     </select>
+                    <p className="mb-2 text-xs text-neutral-500">— or create it —</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="Sell price"
+                        value={draft.sell_price}
+                        onChange={(e) => setNewServiceForm((prev) => ({ ...prev, [k]: { ...draft, sell_price: e.target.value } }))}
+                        className={inputClass}
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="Paid price"
+                        value={draft.paid_price}
+                        onChange={(e) => setNewServiceForm((prev) => ({ ...prev, [k]: { ...draft, paid_price: e.target.value } }))}
+                        className={inputClass}
+                      />
+                    </div>
+                    <button type="button" disabled={loading} onClick={() => createServiceForName(name)} className={`${secondaryButtonClass} mt-2`}>
+                      Create & use
+                    </button>
                   </div>
-                  <p className="mb-2 text-xs text-neutral-500 dark:text-neutral-400">— or create a new service —</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      placeholder="Sell price"
-                      value={draft.sell_price}
-                      onChange={(e) =>
-                        setNewServiceForm((prev) => ({ ...prev, [key]: { ...draft, sell_price: e.target.value } }))
-                      }
-                      className={inputClass}
-                    />
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      placeholder="Paid price"
-                      value={draft.paid_price}
-                      onChange={(e) =>
-                        setNewServiceForm((prev) => ({ ...prev, [key]: { ...draft, paid_price: e.target.value } }))
-                      }
-                      className={inputClass}
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => createServiceForName(name)}
-                    className={`${secondaryButtonClass} mt-2`}
-                  >
-                    Create & use
-                  </button>
-                </div>
-              )
-            })}
+                )
+              })}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {existingChanges.length > 0 && (
-        <div className="mb-4">
-          <h2 className="mb-1 text-sm font-semibold text-neutral-700 dark:text-neutral-300">
-            Changes to existing subscribers ({existingChanges.length})
-          </h2>
-          <p className="mb-2 text-xs text-neutral-500">
-            Name and phone always follow the file. These are managed in the app (payments move the expiry,
-            Deactivate changes the status, the Pay modal sets custom prices), so they're left as they are unless
-            you tick them:
-          </p>
-          <div className="mb-3 grid grid-cols-2 gap-2">
-            {(
-              [
-                ['expiry', 'update_expiry', 'Expiry date'],
-                ['status', 'update_status', 'Connection status'],
-                ['service', 'update_service', 'Service / company'],
-                ['price', 'update_price', 'Custom price'],
-              ] as const
-            ).map(([field, opt, label]) => (
-              <label
-                key={field}
-                className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${
-                  protectedCounts[field] === 0 ? 'border-neutral-100 text-neutral-400' : 'border-neutral-200 text-neutral-800'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={options[opt]}
-                  disabled={protectedCounts[field] === 0}
-                  onChange={(e) => setOptions((o) => ({ ...o, [opt]: e.target.checked }))}
-                  className="h-4 w-4"
-                />
-                Update {label.toLowerCase()} ({protectedCounts[field]})
-              </label>
-            ))}
-          </div>
-          <div className="max-h-72 space-y-1.5 overflow-y-auto">
-            {existingChanges.slice(0, 50).map(({ row, changes }) => (
-              <div key={row.rowIndex} className="rounded-lg border border-neutral-100 bg-white px-3 py-2 text-xs">
-                <p className="font-semibold text-neutral-800">
-                  {row.name} <span className="font-normal text-neutral-400">({row.externalUsername})</span>
+        {p.rejects.length > 0 && (
+          <details className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700" open={p.rejects.length <= 10}>
+            <summary className="cursor-pointer font-medium">
+              {p.rejects.length} row(s) will not be imported
+            </summary>
+            <div className="mt-2 max-h-60 space-y-0.5 overflow-y-auto text-xs">
+              {p.rejects.map((r) => (
+                <p key={`${r.row}-${r.reasons.join()}`}>
+                  Row {r.row} · {r.username || '(blank)'}: {r.reasons.join('; ')}
                 </p>
-                {changes.map((ch) => {
-                  const applies =
-                    ch.field === 'name' || ch.field === 'phone' || options[`update_${ch.field}` as keyof ImportOptions]
-                  return (
-                    <p key={ch.field} className={applies ? 'text-neutral-700' : 'text-neutral-400 line-through'}>
-                      {ch.field}: {ch.from} → {ch.to}
-                    </p>
-                  )
-                })}
-              </div>
-            ))}
-            {existingChanges.length > 50 && (
-              <p className="text-xs text-neutral-400">…and {existingChanges.length - 50} more</p>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div className="mb-4">
-        <h2 className="mb-2 text-sm font-semibold text-neutral-700 dark:text-neutral-300">
-          Sample of changes ({Math.min(15, validRows.length)} of {validRows.length})
-        </h2>
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[640px] text-left text-sm">
-            <thead>
-              <tr className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-700 dark:text-neutral-400">
-                <th className="py-1 pr-3">Username</th>
-                <th className="py-1 pr-3">Name</th>
-                <th className="py-1 pr-3">Company</th>
-                <th className="py-1 pr-3">Service</th>
-                <th className="py-1 pr-3">Owner</th>
-                <th className="py-1 pr-3">Status</th>
-                <th className="py-1 pr-3">Expiry</th>
-                <th className="py-1 pr-3">Type</th>
-              </tr>
-            </thead>
-            <tbody>
-              {validRows.slice(0, 15).map((r) => (
-                <tr key={r.rowIndex} className="border-b border-neutral-100 dark:border-neutral-800">
-                  <td className="py-1 pr-3 text-neutral-800 dark:text-neutral-100">{r.externalUsername}</td>
-                  <td className="py-1 pr-3 text-neutral-800 dark:text-neutral-100">{r.name}</td>
-                  <td className="py-1 pr-3 text-neutral-600 dark:text-neutral-300">{r.companyName}</td>
-                  <td className="py-1 pr-3 text-neutral-600 dark:text-neutral-300">{r.serviceName}</td>
-                  <td className="py-1 pr-3 text-neutral-600 dark:text-neutral-300">{r.ownerName ?? '—'}</td>
-                  <td className="py-1 pr-3 text-neutral-600 dark:text-neutral-300">{statusLabel[r.connectionStatus]}</td>
-                  <td className="py-1 pr-3 text-neutral-600 dark:text-neutral-300">{r.expiryDate ?? '—'}</td>
-                  <td className="py-1 pr-3">
-                    {r.existingSubscriberId ? (
-                      <span className="text-blue-600 dark:text-blue-400">update</span>
-                    ) : (
-                      <span className="text-emerald-600 dark:text-emerald-400">new</span>
-                    )}
-                  </td>
-                </tr>
               ))}
-            </tbody>
-          </table>
+            </div>
+          </details>
+        )}
+
+        {renderNotes()}
+
+        {existingChanges.length > 0 && (
+          <div className="mb-4">
+            <h2 className="mb-1 text-sm font-semibold text-neutral-700">
+              Changes to existing subscribers ({existingChanges.length})
+            </h2>
+            <p className="mb-2 text-xs text-neutral-500">
+              Name, phone and the panel's other details follow the file. These are managed in the app (payments move
+              the expiry, Deactivate changes the status, the Pay modal sets custom prices), so they're left as they
+              are unless you tick them:
+            </p>
+            <div className="mb-3 grid grid-cols-2 gap-2">
+              {(
+                [
+                  ['expiry', 'update_expiry', 'Expiry date'],
+                  ['status', 'update_status', 'Connection status'],
+                  ['service', 'update_service', 'Service'],
+                  ['price', 'update_price', 'Custom price'],
+                ] as const
+              ).map(([field, opt, label]) => (
+                <label
+                  key={field}
+                  className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${
+                    protectedCounts[field] === 0 ? 'border-neutral-100 text-neutral-400' : 'border-neutral-200 text-neutral-800'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={options[opt]}
+                    disabled={protectedCounts[field] === 0}
+                    onChange={(e) => setOptions((o) => ({ ...o, [opt]: e.target.checked }))}
+                    className="h-4 w-4"
+                  />
+                  Update {label.toLowerCase()} ({protectedCounts[field]})
+                </label>
+              ))}
+            </div>
+            <div className="max-h-72 space-y-1.5 overflow-y-auto">
+              {existingChanges.slice(0, 50).map(({ record, changes }) => (
+                <div key={record.row} className="rounded-lg border border-neutral-100 bg-white px-3 py-2 text-xs">
+                  <p className="font-semibold text-neutral-800">
+                    {record.name} <span className="font-normal text-neutral-400">({record.username})</span>
+                  </p>
+                  {changes.map((ch) => {
+                    const applies = ch.field === 'name' || ch.field === 'phone' || options[`update_${ch.field}` as keyof ImportOptions]
+                    return (
+                      <p key={ch.field} className={applies ? 'text-neutral-700' : 'text-neutral-400 line-through'}>
+                        {ch.field}: {ch.from} → {ch.to}
+                      </p>
+                    )
+                  })}
+                </div>
+              ))}
+              {existingChanges.length > 50 && <p className="text-xs text-neutral-400">…and {existingChanges.length - 50} more</p>}
+            </div>
+          </div>
+        )}
+
+        <CountsTable title="Rows per service" counts={report().service_counts} />
+        <CountsTable title="Rows per reseller" counts={report().reseller_counts} />
+
+        <div className="flex flex-wrap gap-2">
+          <button onClick={reset} className={secondaryButtonClass}>
+            Cancel
+          </button>
+          <button onClick={() => downloadJson(reportName('dry-run'), report())} className={secondaryButtonClass}>
+            Download report
+          </button>
+          <button
+            onClick={handleConfirm}
+            disabled={loading || p.accepted.length === 0}
+            className={primaryButtonClass}
+          >
+            {loading ? 'Importing…' : `Confirm import (${p.accepted.length} rows)`}
+          </button>
         </div>
       </div>
+    )
+  }
 
-      <div className="flex gap-2">
-        <button onClick={reset} className={secondaryButtonClass}>
-          Cancel
-        </button>
-        <button onClick={() => setStep('columns')} className={secondaryButtonClass}>
-          Back to columns
-        </button>
-        <button onClick={handleConfirm} disabled={!canConfirm || loading} className={primaryButtonClass}>
-          {loading ? 'Importing…' : `Confirm import (${validRows.length} rows)`}
-        </button>
+  function renderResult() {
+    const res = result!
+    const full = report(res)
+    return (
+      <div>
+        <h1 className="mb-4 text-lg font-semibold text-neutral-900">Import complete · {company.name}</h1>
+        <div className={`${cardClass} mb-4`}>
+          <p className="text-neutral-900">
+            <span className="font-semibold">{res.created}</span> created · <span className="font-semibold">{res.updated}</span>{' '}
+            updated · <span className="font-semibold">{res.unchanged}</span> unchanged ·{' '}
+            <span className="font-semibold">{res.skipped}</span> rejected
+          </p>
+          <p className={`mt-1 text-sm ${full.balanced ? 'text-emerald-700' : 'text-red-600'}`}>
+            {full.balanced
+              ? `All ${full.counts.read} rows of ${filename} accounted for.`
+              : `Counts don't add up to the ${full.counts.read} rows read — check the report.`}
+          </p>
+        </div>
+
+        {error && <p className="mb-4 text-sm text-red-600">{error}</p>}
+
+        <div className={`${cardClass} mb-4 text-sm`}>
+          <p className="mb-1 font-semibold text-neutral-800">Check against the database</p>
+          {!verify ? (
+            <p className="text-neutral-500">{loading ? 'Checking…' : 'Not checked yet.'}</p>
+          ) : verify.diffs.length === 0 ? (
+            <p className="text-emerald-700">
+              All {verify.found} of {verify.expected} imported rows are in {company.name} with the values from the file.
+            </p>
+          ) : (
+            <div className="text-red-700">
+              <p>
+                {verify.found} of {verify.expected} rows found; {verify.diffs.length} difference(s):
+              </p>
+              <div className="mt-1 max-h-60 overflow-y-auto text-xs">
+                {verify.diffs.map((d, i) => (
+                  <p key={i}>
+                    {d.username} · {d.field}: file {d.expected}, database {d.actual}
+                  </p>
+                ))}
+              </div>
+            </div>
+          )}
+          {verify && (
+            <ul className="mt-2 list-disc pl-5 text-xs text-neutral-500">
+              {verify.skipped.map((s) => (
+                <li key={s}>{s}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button onClick={reset} className={primaryButtonClass}>
+            Import another file
+          </button>
+          <button onClick={runVerify} disabled={loading} className={secondaryButtonClass}>
+            Check again
+          </button>
+          <button onClick={() => downloadJson(reportName('committed'), { ...full, verify })} className={secondaryButtonClass}>
+            Download report
+          </button>
+          <Link to="/admin/subscriber-tools?tab=missing" className={secondaryButtonClass}>
+            Subscribers with missing data
+          </Link>
+        </div>
       </div>
-    </div>
-  )
-}
-
-function normalize(name: string) {
-  return name.trim().toLowerCase()
+    )
+  }
 }
 
 function Stat({ label, value, tone }: { label: string; value: number; tone?: string }) {
   return (
     <div className={cardClass}>
-      <p className={`text-xl font-semibold ${tone ?? 'text-neutral-900 dark:text-neutral-100'}`}>{value}</p>
-      <p className="text-xs text-neutral-500 dark:text-neutral-400">{label}</p>
+      <p className={`text-xl font-semibold ${tone ?? 'text-neutral-900'}`}>{value}</p>
+      <p className="text-xs text-neutral-500">{label}</p>
+    </div>
+  )
+}
+
+function CountsTable({ title, counts }: { title: string; counts: Record<string, number> }) {
+  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1])
+  if (entries.length === 0) return null
+  return (
+    <div className="mb-4">
+      <h2 className="mb-1 text-sm font-semibold text-neutral-700">{title} (rows that will import)</h2>
+      <div className={`${cardClass} text-sm`}>
+        {entries.map(([k, n]) => (
+          <p key={k} className="flex justify-between gap-3">
+            <span className="text-neutral-700">{k}</span>
+            <span className="font-medium text-neutral-900">{n}</span>
+          </p>
+        ))}
+      </div>
     </div>
   )
 }
