@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Banknote, Pencil, Clock, Loader2 } from 'lucide-react'
-import { statusDotColor, expiryDay } from '../../lib/subscriberRowHelpers'
+import { statusDotColor, statusRowColor, expiryDay } from '../../lib/subscriberRowHelpers'
 import type { SubscriberWithRelations } from '../../types/subscribers'
 import type { MonthlyLogRow } from '../../types/reports'
 
@@ -142,7 +142,7 @@ export function SubscriberRow({
       </span>
     )
   return (
-    <div className="flex items-center gap-2 rounded-xl border border-neutral-200 bg-white px-3 py-2">
+    <div className={`flex items-center gap-2 rounded-xl border px-3 py-2 ${statusRowColor(log, sub.debt)}`}>
       {onHoldPay && (
         <HoldToPayButton
           name={sub.name}

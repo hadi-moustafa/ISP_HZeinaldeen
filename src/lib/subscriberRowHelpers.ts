@@ -47,6 +47,22 @@ export function statusDotColor(log: MonthlyLogRow | undefined, debt: number): st
   return DOT_COLORS[billingKeyFor(log, debt)]
 }
 
+// Whole-row colour on the subscriber list and dashboard (client request):
+// paid / forgiven rows are green, overdue (debt) rows red. The rest stay
+// white and keep only their dot.
+const ROW_COLORS: Record<BillingKey, string> = {
+  overdue: 'border-red-300 bg-red-100',
+  partial: 'border-neutral-200 bg-white',
+  postponed: 'border-neutral-200 bg-white',
+  paid: 'border-emerald-300 bg-emerald-100',
+  due: 'border-neutral-200 bg-white',
+  none: 'border-neutral-200 bg-white',
+}
+
+export function statusRowColor(log: MonthlyLogRow | undefined, debt: number): string {
+  return ROW_COLORS[billingKeyFor(log, debt)]
+}
+
 // Expiry is shown (and sorted) as day-of-month only -- billing is anchored
 // to a day, not a date. getUTCDate() on the DATE string, never getDate(),
 // which shifts a day west of UTC.
