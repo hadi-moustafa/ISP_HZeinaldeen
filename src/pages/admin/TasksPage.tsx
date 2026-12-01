@@ -32,6 +32,9 @@ import {
 import type { TaskInput, TaskPriority, TaskProductOrder, TaskWithRelations } from '../../types/tasks'
 import { Modal } from '../../components/Modal'
 import { TaskBody, TaskMapPin, TaskMeta, TaskOrders } from '../../components/tasks/TaskDetails'
+import { TaskWorkSection } from '../../components/tasks/TaskWork'
+import { listProducts } from '../../lib/api/products'
+import type { Product } from '../../types/reference'
 import { inputClass, primaryButtonClass, secondaryButtonClass } from '../../lib/uiClasses'
 
 // Each metric box doubles as a filter for the list below it.
@@ -85,6 +88,8 @@ function subscriberAddress(s: TaskSubscriberOption) {
 // resets which rows are open.
 function TaskRow({
   task,
+  products,
+  onChanged,
   onEdit,
   onReopen,
   onDelete,
@@ -92,6 +97,8 @@ function TaskRow({
   onRejectOrder,
 }: {
   task: TaskWithRelations
+  products: Product[]
+  onChanged: () => void
   onEdit: (t: TaskWithRelations) => void
   onReopen: (t: TaskWithRelations) => void
   onDelete: (t: TaskWithRelations) => void
@@ -179,13 +186,33 @@ function TaskRow({
               {!finishedTask && ` · ${PRIORITY_LABEL[priority]} priority`}
             </span>
           </div>
-          <TaskBody task={task} hideContact />
-          <TaskOrders
-            orders={task.task_product_orders}
-            forSubscriber={task.subscriber_id != null}
-            onConfirm={(o, total, paid) => onConfirmOrder(task, o, total, paid)}
-            onReject={(o) => onRejectOrder(task, o)}
-          />
+          {finishedTask ? (
+            <>
+              <TaskBody task={task} hideContact />
+              <TaskOrders
+                orders={task.task_product_orders}
+                forSubscriber={task.subscriber_id != null}
+                onConfirm={(o, total, paid) => onConfirmOrder(task, o, total, paid)}
+                onReject={(o) => onRejectOrder(task, o)}
+              />
+            </>
+          ) : (
+            <>
+              {/* Same work panel as the technician's card: accept, report,
+                  product orders, Done / Half done / Can't be done. The
+                  report is edited there, so it isn't shown twice. Keyed by
+                  updated_at so the report box resets after each save. */}
+              <TaskBody task={{ ...task, report: null }} hideContact />
+              <TaskWorkSection
+                key={task.updated_at}
+                task={task}
+                products={products}
+                onChanged={onChanged}
+                onConfirmOrder={(o, total, paid) => onConfirmOrder(task, o, total, paid)}
+                onRejectOrder={(o) => onRejectOrder(task, o)}
+              />
+            </>
+          )}
           <button
             onClick={() => setTier((t) => (t === 2 ? 1 : 2))}
             aria-expanded={tier === 2}
@@ -210,6 +237,7 @@ export function TasksPage() {
   const [totals, setTotals] = useState({ done: 0, cantDo: 0 })
   const [technicians, setTechnicians] = useState<TechnicianStaff[]>([])
   const [subscribers, setSubscribers] = useState<TaskSubscriberOption[]>([])
+  const [products, setProducts] = useState<Product[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -242,6 +270,9 @@ export function TasksPage() {
     refresh()
     listTechnicians().then(setTechnicians).catch(() => {})
     listTaskSubscriberOptions().then(setSubscribers).catch(() => {})
+    listProducts()
+      .then((rows) => setProducts(rows.filter((p) => p.is_active)))
+      .catch(() => {})
   }, [])
 
   const metrics = useMemo(() => {
@@ -499,6 +530,8 @@ export function TasksPage() {
           <TaskRow
             key={task.id}
             task={task}
+            products={products}
+            onChanged={refresh}
             onEdit={openEdit}
             onReopen={handleReopen}
             onDelete={handleDelete}
@@ -686,6 +719,14 @@ export function TasksPage() {
                 className={inputClass}
               >
                 <option value="">Any technician</option>
+                {/* A task the admin (or any non-technician) accepted is
+                    assigned to them; keep that choice selectable so saving
+                    the form doesn't silently unassign it. */}
+                {editing?.assigned_to &&
+                  editing.assigned_to === form.assignedTo &&
+                  !technicians.some((t) => t.id === editing.assigned_to) && (
+                    <option value={editing.assigned_to}>{editing.assigned_staff?.username ?? 'Current assignee'}</option>
+                  )}
                 {technicians
                   .filter((t) => t.is_active || t.id === form.assignedTo)
                   .map((t) => (
