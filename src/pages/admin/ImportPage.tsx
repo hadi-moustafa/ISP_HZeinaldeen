@@ -20,8 +20,9 @@ import {
   type ProtectedField,
   type VerifyResult,
 } from '../../lib/api/import'
-import { normalizeSheet, readSheet, type NormalizeResult, type NoteKind, type SheetData } from '../../lib/import/normalize'
-import { columnsOk, profileForCompany, type ProviderProfile } from '../../lib/import/providers'
+import { normalizeSheet, readSheet, type NormalizeResult, type NoteKind, type ReportNote, type SheetData } from '../../lib/import/normalize'
+import { missingCoreColumns, profileForCompany, type ProviderProfile } from '../../lib/import/providers'
+import { Modal } from '../../components/Modal'
 import type { Company } from '../../types/reference'
 import type { ImportLog } from '../../types/import'
 import { inputClass, primaryButtonClass, secondaryButtonClass, cardClass } from '../../lib/uiClasses'
@@ -38,6 +39,7 @@ const NOTE_LABELS: Record<NoteKind, string> = {
   nationality_mapped: 'Nationality mapped to Lebanese / Syrian',
   nationality_unknown: 'Nationality not Lebanese / Syrian: left empty',
   mac_case: 'MAC address upper-cased',
+  skipped: 'Missing or unreadable: left empty, row still imported',
   warning: 'Unusual values to check',
 }
 
@@ -71,6 +73,9 @@ export function ImportPage() {
 
   const [result, setResult] = useState<ImportResult | null>(null)
   const [verify, setVerify] = useState<VerifyResult | null>(null)
+  // The "what's missing" popup; 'confirm' = opened from Confirm, so it
+  // offers Skip & import.
+  const [skipPopup, setSkipPopup] = useState<null | 'view' | 'confirm'>(null)
 
   useEffect(() => {
     listImportLogs().then(setLogs).catch(() => {})
@@ -91,6 +96,7 @@ export function ImportPage() {
     setOptions(NO_OPTIONS)
     setResult(null)
     setVerify(null)
+    setSkipPopup(null)
     setError(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
@@ -108,7 +114,7 @@ export function ImportPage() {
       setSheet(data)
       setProfile(p)
       setNormalized(n)
-      if (columnsOk(n.columns)) setRef(await loadImportReferenceData(companyId))
+      if (missingCoreColumns(n.columns).length === 0) setRef(await loadImportReferenceData(companyId))
       setStep('preview')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to read the file')
@@ -124,8 +130,9 @@ export function ImportPage() {
 
   if (step === 'upload' || !sheet || !normalized || !profile) return renderUpload()
 
-  // Columns don't match this company's export: stop here.
-  if (!columnsOk(normalized.columns) || !ref || !plan) return renderColumnError()
+  // Only a missing core column (Username / Name) stops the import; any other
+  // column difference is flagged and skipped.
+  if (missingCoreColumns(normalized.columns).length > 0 || !ref || !plan) return renderColumnError()
 
   const company = ref.company
   const existingChanges = diffExistingRows(plan, ref)
@@ -179,6 +186,7 @@ export function ImportPage() {
 
   async function handleConfirm() {
     if (!plan || !ref) return
+    setSkipPopup(null)
     setLoading(true)
     setError(null)
     try {
@@ -304,34 +312,21 @@ export function ImportPage() {
   }
 
   function renderColumnError() {
-    const c = normalized!.columns
+    const missing = missingCoreColumns(normalized!.columns)
     const companyName = companies.find((x) => x.id === companyId)?.name ?? 'this company'
     return (
       <div>
-        <h1 className="mb-4 text-lg font-semibold text-neutral-900">Columns don't match · {filename}</h1>
+        <h1 className="mb-4 text-lg font-semibold text-neutral-900">Can't import · {filename}</h1>
         {error && <p className="mb-4 text-sm text-red-600">{error}</p>}
-        <div className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">
-          <p className="mb-2">
-            This file's columns aren't what {companyName}'s export ({profile!.label}) has, so nothing was read. Check
-            you picked the right company. If the panel's export really changed, the importer needs updating first —
-            otherwise a column would be silently dropped or read as blank.
-          </p>
-          {c.unknown.length > 0 && (
-            <p>
-              <strong>Columns we don't know:</strong> {c.unknown.join(', ')}
+        {missing.length > 0 && (
+          <div className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">
+            <p className="mb-2">
+              Every subscriber needs a username and a name, and this file has no column for:{' '}
+              <strong>{missing.join(', ')}</strong>. Check you picked the right company ({companyName}) and the right
+              file. Any other missing column is fine: it's skipped and flagged.
             </p>
-          )}
-          {c.missing.length > 0 && (
-            <p>
-              <strong>Expected but missing:</strong> {c.missing.join(', ')}
-            </p>
-          )}
-          {c.duplicated.length > 0 && (
-            <p>
-              <strong>Appear twice:</strong> {c.duplicated.join(', ')}
-            </p>
-          )}
-        </div>
+          </div>
+        )}
         <button onClick={reset} className={secondaryButtonClass}>
           Start again
         </button>
@@ -340,7 +335,7 @@ export function ImportPage() {
   }
 
   function renderNotes() {
-    const notes = normalized!.notes
+    const notes = normalized!.notes.filter((n) => n.kind !== 'skipped')
     const groups = new Map<NoteKind, typeof notes>()
     for (const n of notes) groups.set(n.kind, [...(groups.get(n.kind) ?? []), n])
     if (groups.size === 0) return null
@@ -386,8 +381,30 @@ export function ImportPage() {
           <Stat label="Rows in file" value={sheet!.rows.length} />
           <Stat label="New subscribers" value={newCount} tone="text-emerald-600" />
           <Stat label={`Already in ${company.name}`} value={existingCount} tone="text-blue-600" />
-          <Stat label="Rejected" value={p.rejects.length} tone="text-red-600" />
+          <Stat label="Not imported (no username/name)" value={p.rejects.length} tone="text-red-600" />
         </div>
+
+        {(p.skipped.length > 0 || p.rejects.length > 0) && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-md bg-orange-50 p-3 text-sm text-orange-800">
+            <p>
+              {skippedRowCount(p.skipped) > 0 && (
+                <>
+                  <strong>{skippedRowCount(p.skipped)}</strong> row(s) have missing or unreadable data. They still import;
+                  only that data is skipped.{' '}
+                </>
+              )}
+              {p.skipped.some((n) => n.row === 1) && <>Some columns differ from {company.name}'s usual export. </>}
+              {p.rejects.length > 0 && (
+                <>
+                  <strong>{p.rejects.length}</strong> row(s) have no username or name and are skipped.
+                </>
+              )}
+            </p>
+            <button type="button" onClick={() => setSkipPopup('view')} className={secondaryButtonClass}>
+              See what's missing
+            </button>
+          </div>
+        )}
 
         {p.unresolvedServices.length > 0 && (
           <div className="mb-4">
@@ -395,8 +412,8 @@ export function ImportPage() {
               Services not found under {company.name}
             </h2>
             <p className="mb-2 text-xs text-neutral-500">
-              Rows with these services are rejected unless you map each one to an existing {company.name} service or
-              create it. Plans are never created automatically.
+              Rows with these services import without a service (existing subscribers keep theirs) unless you map
+              each one to an existing {company.name} service or create it. Plans are never created automatically.
             </p>
             <div className="space-y-2">
               {p.unresolvedServices.map((name) => {
@@ -451,7 +468,7 @@ export function ImportPage() {
         {p.rejects.length > 0 && (
           <details className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700" open={p.rejects.length <= 10}>
             <summary className="cursor-pointer font-medium">
-              {p.rejects.length} row(s) will not be imported
+              {p.rejects.length} row(s) will not be imported (no username or name)
             </summary>
             <div className="mt-2 max-h-60 space-y-0.5 overflow-y-auto text-xs">
               {p.rejects.map((r) => (
@@ -533,14 +550,88 @@ export function ImportPage() {
             Download report
           </button>
           <button
-            onClick={handleConfirm}
+            onClick={() => (p.skipped.length > 0 || p.rejects.length > 0 ? setSkipPopup('confirm') : handleConfirm())}
             disabled={loading || p.accepted.length === 0}
             className={primaryButtonClass}
           >
             {loading ? 'Importing…' : `Confirm import (${p.accepted.length} rows)`}
           </button>
         </div>
+        {renderSkipPopup()}
       </div>
+    )
+  }
+
+  function renderSkipPopup() {
+    const p = plan!
+    const fileLevel = p.skipped.filter((n) => n.row === 1)
+    const byColumn = new Map<string, ReportNote[]>()
+    for (const n of p.skipped) {
+      if (n.row === 1) continue
+      const k = n.column ?? 'Other'
+      byColumn.set(k, [...(byColumn.get(k) ?? []), n])
+    }
+    return (
+      <Modal
+        open={skipPopup !== null}
+        onClose={() => setSkipPopup(null)}
+        title={skipPopup === 'confirm' ? 'Some data is missing' : "What's missing"}
+      >
+        <p className="mb-3 text-sm text-neutral-600">
+          {p.accepted.length} row(s) will import. The values below are missing or unreadable, so they're left empty
+          and the rest of the row is saved. Nothing already in the app is wiped by a blank. You can fix them later
+          from Subscribers with missing data.
+        </p>
+        {fileLevel.length > 0 && (
+          <div className="mb-3">
+            <p className="mb-1 text-sm font-semibold text-neutral-800">Columns</p>
+            <ul className="list-disc pl-5 text-xs text-neutral-600">
+              {fileLevel.map((n, i) => (
+                <li key={i}>{n.message}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {[...byColumn].map(([column, list]) => (
+          <details key={column} className="mb-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm" open={byColumn.size === 1}>
+            <summary className="cursor-pointer font-medium text-neutral-800">
+              {column} <span className="text-orange-700">({list.length} row{list.length === 1 ? '' : 's'})</span>
+            </summary>
+            <div className="mt-1 max-h-48 space-y-0.5 overflow-y-auto text-xs text-neutral-600">
+              {list.map((n, i) => (
+                <p key={i}>
+                  Row {n.row} · {n.username}
+                  {n.from !== undefined ? `: "${n.from}"` : ''} — {n.message}
+                </p>
+              ))}
+            </div>
+          </details>
+        ))}
+        {p.rejects.length > 0 && (
+          <details className="mb-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+            <summary className="cursor-pointer font-medium">
+              Not imported: no username or name ({p.rejects.length} row{p.rejects.length === 1 ? '' : 's'})
+            </summary>
+            <div className="mt-1 max-h-48 space-y-0.5 overflow-y-auto text-xs">
+              {p.rejects.map((r) => (
+                <p key={`${r.row}-${r.reasons.join()}`}>
+                  Row {r.row} · {r.username || '(blank)'}: {r.reasons.join('; ')}
+                </p>
+              ))}
+            </div>
+          </details>
+        )}
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
+          <button type="button" onClick={() => setSkipPopup(null)} className={secondaryButtonClass}>
+            {skipPopup === 'confirm' ? 'Back' : 'Close'}
+          </button>
+          {skipPopup === 'confirm' && (
+            <button type="button" onClick={handleConfirm} disabled={loading || p.accepted.length === 0} className={primaryButtonClass}>
+              Skip missing data & import ({p.accepted.length})
+            </button>
+          )}
+        </div>
+      </Modal>
     )
   }
 
@@ -554,13 +645,21 @@ export function ImportPage() {
           <p className="text-neutral-900">
             <span className="font-semibold">{res.created}</span> created · <span className="font-semibold">{res.updated}</span>{' '}
             updated · <span className="font-semibold">{res.unchanged}</span> unchanged ·{' '}
-            <span className="font-semibold">{res.skipped}</span> rejected
+            <span className="font-semibold">{res.skipped}</span> not imported (no username/name)
           </p>
           <p className={`mt-1 text-sm ${full.balanced ? 'text-emerald-700' : 'text-red-600'}`}>
             {full.balanced
               ? `All ${full.counts.read} rows of ${filename} accounted for.`
               : `Counts don't add up to the ${full.counts.read} rows read — check the report.`}
           </p>
+          {skippedRowCount(plan!.skipped) > 0 && (
+            <p className="mt-1 text-sm text-orange-700">
+              {skippedRowCount(plan!.skipped)} row(s) were imported with some data skipped (left empty).{' '}
+              <button type="button" onClick={() => setSkipPopup('view')} className="font-medium underline">
+                See what's missing
+              </button>
+            </p>
+          )}
         </div>
 
         {error && <p className="mb-4 text-sm text-red-600">{error}</p>}
@@ -610,9 +709,15 @@ export function ImportPage() {
             Subscribers with missing data
           </Link>
         </div>
+        {renderSkipPopup()}
       </div>
     )
   }
+}
+
+// Rows (not file-level column notes) with at least one skipped value.
+function skippedRowCount(skipped: ReportNote[]) {
+  return new Set(skipped.filter((n) => n.row !== 1).map((n) => n.row)).size
 }
 
 function Stat({ label, value, tone }: { label: string; value: number; tone?: string }) {

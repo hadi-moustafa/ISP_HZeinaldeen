@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { existsSync, readFileSync } from 'node:fs'
 import * as XLSX from 'xlsx'
 import { normalizeSheet, readSheet, type SheetData } from '../src/lib/import/normalize'
-import { BASE_COLUMNS, PROVIDERS, QUOTA_COLUMNS, checkColumns, columnsOk, type ProviderProfile } from '../src/lib/import/providers'
+import { BASE_COLUMNS, PROVIDERS, QUOTA_COLUMNS, checkColumns, columnsOk, missingCoreColumns, type ProviderProfile } from '../src/lib/import/providers'
 
 const TODAY = '2026-12-01'
 const profile = (key: string) => PROVIDERS.find((p) => p.key === key)!
@@ -51,6 +51,27 @@ describe('columns', () => {
   })
   it('Terra’s quota columns are unknown to other companies', () => {
     expect(checkColumns([...BASE_COLUMNS, ...QUOTA_COLUMNS], profile('hp')).unknown).toEqual([...QUOTA_COLUMNS])
+  })
+  it('only a missing Username/Name column is a hard stop', () => {
+    expect(missingCoreColumns(checkColumns(BASE_COLUMNS.filter((c) => c !== 'Service'), profile('hp')))).toEqual([])
+    expect(missingCoreColumns(checkColumns(BASE_COLUMNS.filter((c) => c !== 'Name'), profile('hp')))).toEqual(['Name'])
+  })
+  it('unknown and missing non-core columns are flagged; rows still import', () => {
+    const hp = profile('hp')
+    const headers = [...hp.columns.filter((c) => c !== 'Mac Address' && c !== 'Service'), 'Static IP']
+    const values = row(hp, {})
+    const cells = hp.columns
+      .map((c, i) => [c, values[i]] as const)
+      .filter(([c]) => c !== 'Mac Address' && c !== 'Service')
+      .map(([, v]) => v)
+    const r = normalizeSheet(sheetFrom(headers, [[...cells, '10.0.0.1']]), hp, TODAY)
+    expect(r.rejects).toEqual([])
+    expect(r.records).toHaveLength(1)
+    expect(r.records[0].service).toBe('')
+    const file = r.notes.filter((n) => n.kind === 'skipped' && n.row === 1).map((n) => n.message)
+    expect(file.some((m) => m?.includes('Static IP'))).toBe(true)
+    expect(file.some((m) => m?.includes('Mac Address'))).toBe(true)
+    expect(file.some((m) => m?.includes('Service'))).toBe(true)
   })
   it('matches header wording regardless of case/spacing', () => {
     const headers = BASE_COLUMNS.map((h) => ` ${h.toUpperCase()} `)
@@ -187,16 +208,33 @@ describe('dates', () => {
     expect(w.some((m) => m?.includes('already passed'))).toBe(true)
     expect(w.some((m) => m?.includes('in the future'))).toBe(true)
   })
-  it('an unreadable date rejects the row', () => {
+  it('an unreadable date is skipped (left empty, flagged); the row imports', () => {
     const hp = profile('hp')
     const r = normalizeSheet(sheetFrom([...hp.columns], [row(hp, { Expiry: 'soon' })]), hp, TODAY)
-    expect(r.rejects[0].reasons[0]).toMatch(/Expiry is not a date/)
+    expect(r.rejects).toEqual([])
+    expect(r.records[0].expiryDate).toBeNull()
+    expect(r.notes.find((n) => n.kind === 'skipped')).toMatchObject({ column: 'Expiry', from: 'soon' })
+  })
+  it('missing service is skipped; missing name/username rejects', () => {
+    const hp = profile('hp')
+    const r = normalizeSheet(
+      sheetFrom([...hp.columns], [
+        row(hp, { Username: 'a', Service: null }),
+        row(hp, { Username: 'b', Name: null }),
+        row(hp, { Username: null }),
+      ]),
+      hp,
+      TODAY,
+    )
+    expect(r.records.map((x) => x.username)).toEqual(['a'])
+    expect(r.notes.some((n) => n.kind === 'skipped' && n.column === 'Service')).toBe(true)
+    expect(r.rejects.map((x) => x.reasons[0])).toEqual(['missing name', 'missing username'])
   })
 })
 
 describe('validation', () => {
   const nova = profile('nova')
-  it('MAC: lowercase is upper-cased (noted); malformed rejects', () => {
+  it('MAC: lowercase is upper-cased (noted); malformed is skipped', () => {
     const r = normalizeSheet(
       sheetFrom([...nova.columns], [
         row(nova, { Username: 'a', 'Mac Address': '80:af:ca:db:cf:6d' }),
@@ -207,9 +245,11 @@ describe('validation', () => {
     )
     expect(r.records[0].mac).toBe('80:AF:CA:DB:CF:6D')
     expect(r.notes.some((n) => n.kind === 'mac_case')).toBe(true)
-    expect(r.rejects.map((x) => x.username)).toEqual(['b'])
+    expect(r.rejects).toEqual([])
+    expect(r.records[1].mac).toBeNull()
+    expect(r.notes.some((n) => n.kind === 'skipped' && n.username === 'b')).toBe(true)
   })
-  it('duplicate usernames (any case) and MACs in one file reject every copy', () => {
+  it('duplicate usernames (any case) reject every copy; duplicate MACs only lose the MAC', () => {
     const r = normalizeSheet(
       sheetFrom([...nova.columns], [
         row(nova, { Username: 'hzd1', 'Mac Address': '80:AF:CA:00:00:01' }),
@@ -221,8 +261,9 @@ describe('validation', () => {
       nova,
       TODAY,
     )
-    expect(r.records.map((x) => x.username)).toEqual(['ok'])
-    expect(r.rejects).toHaveLength(4)
+    expect(r.records.map((x) => x.username)).toEqual(['x', 'y', 'ok'])
+    expect(r.records.map((x) => x.mac)).toEqual([null, null, '80:AF:CA:00:00:04'])
+    expect(r.rejects).toHaveLength(2)
   })
   it('Blocked: 0/1 only; 1 is suspended + flagged', () => {
     const r = normalizeSheet(
@@ -231,7 +272,9 @@ describe('validation', () => {
       TODAY,
     )
     expect(r.records[0].blocked).toBe(true)
-    expect(r.rejects[0].reasons[0]).toMatch(/Blocked/)
+    expect(r.records[1].blocked).toBe(false)
+    expect(r.rejects).toEqual([])
+    expect(r.notes.some((n) => n.kind === 'skipped' && n.column === 'Blocked')).toBe(true)
   })
   it('Terra quota columns are read as whole numbers beyond 32 bits', () => {
     const t = profile('mdiab')

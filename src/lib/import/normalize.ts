@@ -1,7 +1,11 @@
 // Reads one ISP export and turns each row into a canonical record, without
 // touching the database. Rules (agreed with the client, 2026-12):
-//   - every row is either a record or a reject with reasons; nothing is
-//     dropped silently,
+//   - only core data (username, name) can stop a row: a row missing one
+//     of those, or whose username appears twice, is rejected with reasons,
+//   - anything else that's missing or unreadable (service, a date, a
+//     number, the MAC...) is left empty for that row, flagged as a
+//     'skipped' note, and the row still imports; nothing is dropped
+//     silently,
 //   - text is trimmed and otherwise kept as written (case, Arabic,
 //     transliterations); "None" / "N/A" / whitespace become empty and each
 //     such change is noted,
@@ -13,7 +17,7 @@
 import * as XLSX from 'xlsx'
 import type { Nationality } from '../../types/subscribers'
 import { normalizePhone } from '../phone'
-import { checkColumns, type ColumnCheck, type ProviderProfile, type SourceColumn } from './providers'
+import { checkColumns, CORE_COLUMNS, type ColumnCheck, type ProviderProfile, type SourceColumn } from './providers'
 
 export interface SheetData {
   sheetName: string
@@ -49,6 +53,7 @@ export type NoteKind =
   | 'nationality_mapped' // Arabic/variant -> Lebanese/Syrian
   | 'nationality_unknown' // not stored in the Lebanese/Syrian field
   | 'mac_case' // MAC upper-cased
+  | 'skipped' // value missing or unreadable: left empty, row still imported
   | 'warning'
 
 export interface ReportNote {
@@ -72,7 +77,7 @@ export interface CanonicalRecord {
   note: string | null
   reseller: string | null
   expiryDate: string | null // YYYY-MM-DD
-  service: string
+  service: string // '' = none in the file (imported without a service)
   blocked: boolean
   switchValue: string | null
   connectionDate: string | null // YYYY-MM-DD, from Date Created
@@ -184,6 +189,9 @@ export function normalizeSheet(sheet: SheetData, profile: ProviderProfile, today
     const rowNotes: Omit<ReportNote, 'username'>[] = []
     const has = (col: SourceColumn) => index.has(col)
     const raw = (col: SourceColumn): unknown => (has(col) ? cells[index.get(col)!] : null)
+    // Non-core value missing or unreadable: left empty, row still imports.
+    const skip = (col: SourceColumn, value: string | null, message: string) =>
+      rowNotes.push({ row, column: col, kind: 'skipped', ...(value !== null ? { from: value } : {}), message })
 
     // Trimmed text, with "None" / "N/A" / whitespace -> null (noted).
     const text = (col: SourceColumn): string | null => {
@@ -212,7 +220,7 @@ export function normalizeSheet(sheet: SheetData, profile: ProviderProfile, today
       if (v == null || cellText(v).trim() === '') return null
       const n = typeof v === 'number' ? v : Number(cellText(v).trim())
       if (!Number.isFinite(n) || (integer && !Number.isInteger(n))) {
-        reasons.push(`${col} is not a ${integer ? 'whole ' : ''}number: "${cellText(v)}"`)
+        skip(col, cellText(v), `not a ${integer ? 'whole ' : ''}number`)
         return null
       }
       return n
@@ -225,7 +233,7 @@ export function normalizeSheet(sheet: SheetData, profile: ProviderProfile, today
       const parsed =
         typeof v === 'number' ? serialToDate(v, sheet.date1904) : v instanceof Date ? null : textToDate(cellText(v).trim())
       if (!parsed) {
-        reasons.push(`${col} is not a date: "${cellText(v)}"`)
+        skip(col, cellText(v), 'not a date')
         return null
       }
       if (parsed.droppedTime) {
@@ -246,7 +254,7 @@ export function normalizeSheet(sheet: SheetData, profile: ProviderProfile, today
     const service = text('Service') ?? ''
     if (!username) reasons.push('missing username')
     if (!name) reasons.push('missing name')
-    if (!service) reasons.push('missing service')
+    if (!service && has('Service')) skip('Service', null, 'no service: imported without one (existing subscribers keep theirs)')
 
     // Phone: raw kept as written; normalised copy is +<digits>.
     const phoneRaw = text('Mobile')
@@ -279,7 +287,7 @@ export function normalizeSheet(sheet: SheetData, profile: ProviderProfile, today
     if (mac) {
       const upper = mac.toUpperCase()
       if (!MAC_RE.test(upper)) {
-        reasons.push(`invalid MAC address: "${mac}"`)
+        skip('Mac Address', mac, 'not a valid MAC address')
         mac = null
       } else {
         if (upper !== mac) rowNotes.push({ row, column: 'Mac Address', kind: 'mac_case', from: mac, to: upper })
@@ -295,7 +303,7 @@ export function normalizeSheet(sheet: SheetData, profile: ProviderProfile, today
         blocked = true
         rowNotes.push({ row, column: 'Blocked', kind: 'warning', message: 'Blocked = 1: imported as suspended' })
       } else if (b !== '0') {
-        reasons.push(`Blocked must be 0 or 1, got "${b}"`)
+        skip('Blocked', b, 'not 0 or 1: treated as not blocked')
       }
     }
 
@@ -359,13 +367,41 @@ export function normalizeSheet(sheet: SheetData, profile: ProviderProfile, today
     else records.push(record)
   })
 
-  // Duplicates inside the file: we can't tell which copy is right, so every
-  // copy is rejected.
+  // Duplicate usernames inside the file: we can't tell which copy is right,
+  // so every copy is rejected (username is core). A duplicate MAC only
+  // loses the MAC: the rows still import, without it.
   rejectDuplicates(records, rejects, (r) => r.username.toLowerCase(), (v) => `username "${v}" appears more than once in the file`)
-  rejectDuplicates(records, rejects, (r) => r.mac, (v) => `MAC ${v} appears more than once in the file`)
+  dropDuplicateMacs(records, notes)
+
+  // Columns: a missing core column stops everything (checked by the page);
+  // anything else is flagged once and the import goes on.
+  const columnNotes: ReportNote[] = []
+  const fileNote = (message: string): ReportNote => ({ row: 1, username: '', column: null, kind: 'skipped', message })
+  for (const h of columns.unknown) columnNotes.push(fileNote(`column "${h}" isn't one we know: ignored`))
+  for (const c of columns.missing.filter((c) => !CORE_COLUMNS.includes(c)))
+    columnNotes.push(fileNote(`column "${c}" is missing from the file: left empty for every row`))
+  for (const c of columns.duplicated) columnNotes.push(fileNote(`column "${c}" appears twice: the first one is used`))
 
   rejects.sort((a, b) => a.row - b.row)
-  return { columns, records, rejects, notes }
+  return { columns, records, rejects, notes: [...columnNotes, ...notes] }
+}
+
+function dropDuplicateMacs(records: CanonicalRecord[], notes: ReportNote[]) {
+  const counts = new Map<string, number>()
+  for (const r of records) if (r.mac) counts.set(r.mac, (counts.get(r.mac) ?? 0) + 1)
+  for (const r of records) {
+    if (r.mac && counts.get(r.mac)! > 1) {
+      notes.push({
+        row: r.row,
+        username: r.username,
+        column: 'Mac Address',
+        kind: 'skipped',
+        from: r.mac,
+        message: 'appears more than once in the file: MAC left empty',
+      })
+      r.mac = null
+    }
+  }
 }
 
 function rejectDuplicates(
@@ -386,23 +422,6 @@ function rejectDuplicates(
       records.splice(i, 1)
     }
   }
-}
-
-// Reject rows for reasons only the database can tell (unknown service, MAC
-// owned by someone else). Returns the rows that are still importable.
-export function rejectRecords(
-  result: NormalizeResult,
-  reasonFor: (r: CanonicalRecord) => string[],
-): { accepted: CanonicalRecord[]; rejects: RowReject[] } {
-  const accepted: CanonicalRecord[] = []
-  const rejects = [...result.rejects]
-  for (const r of result.records) {
-    const reasons = reasonFor(r)
-    if (reasons.length) rejects.push({ row: r.row, username: r.username, reasons })
-    else accepted.push(r)
-  }
-  rejects.sort((a, b) => a.row - b.row)
-  return { accepted, rejects }
 }
 
 export function countBy(records: CanonicalRecord[], key: (r: CanonicalRecord) => string | null) {

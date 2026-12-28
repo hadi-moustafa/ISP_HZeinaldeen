@@ -12,7 +12,7 @@ export interface ImportBatchRow {
   connection_status: ConnectionStatus
   expiry_date: string | null
   connection_date: string | null
-  service_id: string
+  service_id: string | null
   company_id: string
   owner_name: string | null
   has_collector: boolean

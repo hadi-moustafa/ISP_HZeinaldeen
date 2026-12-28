@@ -14,7 +14,6 @@ import type { Company, Collector, ServiceWithCompany } from '../../types/referen
 import type { ImportBatchRow, ImportLog } from '../../types/import'
 import {
   countBy,
-  rejectRecords,
   type CanonicalRecord,
   type NormalizeResult,
   type ReportNote,
@@ -103,9 +102,13 @@ export async function loadImportReferenceData(companyId: string): Promise<Import
 
 export interface ImportPlan {
   accepted: CanonicalRecord[]
-  rejects: RowReject[]
+  rejects: RowReject[] // core data missing: the row isn't imported
+  // Values left out of rows that still import (non-core data missing or
+  // unreadable), plus file-level column flags. Shown in the "Skip" popup.
+  skipped: ReportNote[]
   // Service names in the file with no service of that name under this
-  // company (and no mapping picked in the preview). Their rows are rejected.
+  // company (and no mapping picked in the preview). Their rows import
+  // without a service unless the admin maps or creates one.
   unresolvedServices: string[]
   serviceIdFor: (r: CanonicalRecord) => string | null
   existingFor: (r: CanonicalRecord) => ExistingSubscriberSnapshot | null
@@ -119,27 +122,53 @@ export function planImport(
   serviceOverrides: Record<string, string>,
 ): ImportPlan {
   const serviceByName = new Map(ref.services.map((s) => [key(s.name), s.id]))
-  const serviceIdFor = (r: CanonicalRecord) => serviceByName.get(key(r.service)) ?? serviceOverrides[key(r.service)] ?? null
+  const serviceIdFor = (r: CanonicalRecord) =>
+    r.service ? (serviceByName.get(key(r.service)) ?? serviceOverrides[key(r.service)] ?? null) : null
   const existingFor = (r: CanonicalRecord) => ref.existingByUsername.get(key(r.username)) ?? null
 
   const unresolved = new Set<string>()
-  const { accepted, rejects } = rejectRecords(normalized, (r) => {
-    const reasons: string[] = []
-    if (!serviceIdFor(r)) {
+  const skipped: ReportNote[] = normalized.notes.filter((n) => n.kind === 'skipped')
+  const accepted: CanonicalRecord[] = []
+  for (const rec of normalized.records) {
+    let r = rec
+    if (r.service && !serviceIdFor(r)) {
       unresolved.add(r.service)
-      reasons.push(`unmapped service "${r.service}"`)
+      skipped.push({
+        row: r.row,
+        username: r.username,
+        column: 'Service',
+        kind: 'skipped',
+        from: r.service,
+        message: `no such service under ${ref.company.name}: imported without one (existing subscribers keep theirs)`,
+      })
     }
     if (r.mac) {
       const owner = ref.macOwners.get(r.mac)
       const self = existingFor(r)
       if (owner && owner.id !== self?.id) {
         const where = ref.companies.find((c) => c.id === owner.company_id)?.name ?? 'no company'
-        reasons.push(`MAC ${r.mac} already belongs to ${owner.name} (${owner.username ?? 'no username'}, ${where})`)
+        skipped.push({
+          row: r.row,
+          username: r.username,
+          column: 'Mac Address',
+          kind: 'skipped',
+          from: r.mac,
+          message: `already belongs to ${owner.name} (${owner.username ?? 'no username'}, ${where}): MAC left empty`,
+        })
+        r = { ...r, mac: null }
       }
     }
-    return reasons
-  })
-  return { accepted, rejects, unresolvedServices: [...unresolved], serviceIdFor, existingFor }
+    accepted.push(r)
+  }
+  skipped.sort((a, b) => a.row - b.row)
+  return {
+    accepted,
+    rejects: normalized.rejects,
+    skipped,
+    unresolvedServices: [...unresolved],
+    serviceIdFor,
+    existingFor,
+  }
 }
 
 // --- what a re-import would change on existing subscribers --------------------
@@ -203,7 +232,7 @@ export function buildBatchRows(plan: ImportPlan, ref: ImportReferenceData): Impo
       connection_status: r.blocked ? 'suspended' : 'active',
       expiry_date: r.expiryDate,
       connection_date: r.connectionDate,
-      service_id: plan.serviceIdFor(r)!,
+      service_id: plan.serviceIdFor(r),
       company_id: ref.company.id,
       owner_name: r.reseller,
       has_collector: Boolean(collector),
@@ -281,6 +310,7 @@ export interface ImportReport {
   }
   balanced: boolean | null
   rejects: RowReject[]
+  skipped: ReportNote[]
   notes: ReportNote[]
   service_counts: Record<string, number>
   reseller_counts: Record<string, number>
@@ -322,8 +352,9 @@ export function buildReport(args: {
       ? counts.read === result.created + result.updated + result.unchanged + counts.rejected
       : counts.read === counts.expected_new + counts.expected_existing + counts.rejected,
     rejects: plan.rejects,
+    skipped: plan.skipped,
     notes: args.notes,
-    service_counts: countBy(all, (r) => r.service),
+    service_counts: countBy(all, (r) => r.service || null),
     reseller_counts: countBy(all, (r) => r.reseller),
     options: args.options,
     outcomes: result?.outcomes,
@@ -436,7 +467,8 @@ export async function verifyImport(
     cmp('owner', ownerKey(r.reseller), ownerKey(s.owners?.name), given(r.reseller))
     cmp('expiry_date', r.expiryDate, s.expiry_date, (isNew || options.update_expiry) && given(r.expiryDate))
     cmp('connection_status', r.blocked ? 'suspended' : 'active', s.connection_status, isNew || options.update_status)
-    cmp('service', plan.serviceIdFor(r), s.service_id, isNew || options.update_service)
+    // No service in the file: an existing subscriber keeps theirs.
+    cmp('service', plan.serviceIdFor(r), s.service_id, isNew || (options.update_service && plan.serviceIdFor(r) !== null))
   }
 
   const skipped: string[] = []

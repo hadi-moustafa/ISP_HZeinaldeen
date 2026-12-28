@@ -109,6 +109,16 @@ export function checkColumns(headers: string[], profile: ProviderProfile): Colum
   }
 }
 
+// Without these a row can't be identified, so a file missing one can't be
+// imported at all. Every other column is optional: missing -> empty,
+// flagged; unknown -> ignored, flagged.
+export const CORE_COLUMNS: readonly SourceColumn[] = ['Username', 'Name']
+
+export function missingCoreColumns(check: ColumnCheck): SourceColumn[] {
+  return check.missing.filter((c) => CORE_COLUMNS.includes(c))
+}
+
+// Exact match with this company's export (no column flags at all).
 export function columnsOk(check: ColumnCheck) {
   return check.unknown.length === 0 && check.missing.length === 0 && check.duplicated.length === 0
 }
